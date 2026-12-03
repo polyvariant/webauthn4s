@@ -19,7 +19,7 @@ package org.polyvariant.webauthn4s
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
-/** OpenSSL bindings for ES256 verify. Opaque handles (`EVP_MD_CTX*`, `EVP_PKEY*`, `EVP_MD*`,
+/** OpenSSL bindings for signature verify. Opaque handles (`EVP_MD_CTX*`, `EVP_PKEY*`, `EVP_MD*`,
   * `ENGINE*`) are represented as `Ptr[Byte]` — we only pass them back, never dereference.
   *
   * Consumers must link OpenSSL's libcrypto into the final Native binary (`-lcrypto`); this library
@@ -61,20 +61,37 @@ private object openssl {
   def EVP_PKEY_free(pkey: Ptr[Byte]): Unit = extern
 }
 
-/** Native ES256 verify via OpenSSL `EVP_DigestVerify`. `EVP_sha256()` hashes `message` internally
-  * and the signature is the DER ECDSA form, matching the JVM JCA branch.
+/** Native signature verify via OpenSSL `EVP_DigestVerify`. For ES256, `EVP_sha256()` hashes
+  * `message` internally and the signature is the DER ECDSA form, matching the JVM JCA branch.
+  * ML-DSA (OpenSSL 3.5+) takes no digest — a NULL `EVP_MD` selects pure ML-DSA with an empty
+  * context, and only the one-shot `EVP_DigestVerify` supports it, which is the call used for both.
+  * An OpenSSL older than 3.5 can't decode an ML-DSA SPKI, so `d2i_PUBKEY` fails and ML-DSA fails
+  * closed.
   *
   * The whole verify is a self-contained call into C (allocations, FFI), so the worker is named
-  * `verifyUnsafe`; `Es256.verifySig` is the pure, total boundary over it.
+  * `verifyUnsafe`; `Signatures.verify` is the pure, total boundary over it.
   */
-private[webauthn4s] object Es256Platform {
+private[webauthn4s] object SignaturePlatform {
 
-  def verify(publicKeySpki: Array[Byte], message: Array[Byte], signature: Array[Byte]): Boolean =
+  def verify(
+    algorithm: SignatureAlgorithm,
+    publicKeySpki: Array[Byte],
+    message: Array[Byte],
+    signature: Array[Byte],
+  ): Boolean =
     Zone {
-      verifyUnsafe(publicKeySpki, message, signature)
+      verifyUnsafe(algorithm, publicKeySpki, message, signature)
+    }
+
+  private def digest(algorithm: SignatureAlgorithm): Ptr[Byte] =
+    algorithm match {
+      case SignatureAlgorithm.Es256 => openssl.EVP_sha256()
+      case SignatureAlgorithm.MlDsa44 | SignatureAlgorithm.MlDsa65 | SignatureAlgorithm.MlDsa87 =>
+        null
     }
 
   private def verifyUnsafe(
+    algorithm: SignatureAlgorithm,
     publicKeySpki: Array[Byte],
     message: Array[Byte],
     signature: Array[Byte],
@@ -98,7 +115,7 @@ private[webauthn4s] object Es256Platform {
           false
         else
           try {
-            val initRc = openssl.EVP_DigestVerifyInit(ctx, null, openssl.EVP_sha256(), null, pkey)
+            val initRc = openssl.EVP_DigestVerifyInit(ctx, null, digest(algorithm), null, pkey)
             if (initRc != 1)
               false
             else

@@ -25,12 +25,22 @@ import scodec.bits.ByteVector
   * the only auth check performed.
   *
   * Pure and total: all inputs in, a `Right(())` / `Left(reason)` out. Cross-compiles JVM + Native —
-  * the only platform-specific call is `Es256.verifySig`.
+  * the only platform-specific call is `Signatures.verify`.
   */
 object AssertionVerifier {
 
   /** The expected relying-party context.
     *
+    * @param publicKeySpki
+    *   the credential's public key, as a DER SubjectPublicKeyInfo. Its shape decides the algorithm
+    *   (see [[SignatureAlgorithm.fromSpki]]), which must be in `allowedAlgorithms`.
+    * @param allowedAlgorithms
+    *   the signature algorithms a credential may use. Defaults to the post-quantum ML-DSA family
+    *   ([[SignatureAlgorithm.quantumSafe]]): an ES256 credential is rejected unless
+    *   [[SignatureAlgorithm.Es256]] is added here deliberately. A P-256 key falls to a large enough
+    *   quantum computer, which could then forge logins for it — and the public key is not a secret.
+    *   Most authenticators in use today only offer ES256, so allowing it is a trade-off to make
+    *   knowingly, ideally while migrating credentials to ML-DSA.
     * @param requireUserVerification
     *   whether the authenticator must have verified the user (PIN, biometric, device unlock) — the
     *   UV flag. Without it an assertion only proves possession: anyone holding an unlocked security
@@ -56,6 +66,7 @@ object AssertionVerifier {
     requireUserVerification: Boolean = true,
     signCount: Long = 0L,
     allowCrossOrigin: Boolean = false,
+    allowedAlgorithms: Set[SignatureAlgorithm] = SignatureAlgorithm.quantumSafe,
   )
 
   /** Raw assertion fields as received from the browser (already base64url-decoded into bytes;
@@ -97,9 +108,17 @@ object AssertionVerifier {
         authData.userVerified || !expected.requireUserVerification,
         "user-verified flag not set",
       )
+      algorithm <- SignatureAlgorithm
+        .fromSpki(expected.publicKeySpki)
+        .toRight("unsupported public key")
+      _ <- check(
+        expected.allowedAlgorithms.contains(algorithm),
+        s"signature algorithm not allowed: $algorithm",
+      )
       signedMessage = assertion.authenticatorData ++ sha256(assertion.clientDataJson)
       _ <- check(
-        Es256.verifySig(
+        Signatures.verify(
+          algorithm,
           expected.publicKeySpki.toArray,
           signedMessage.toArray,
           assertion.signature.toArray,
