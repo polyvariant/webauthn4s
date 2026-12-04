@@ -73,8 +73,14 @@ class AssertionVerifierTest extends munit.FunSuite {
   private val challenge: Challenge.Validated =
     Challenge.Validated(hex"0102030405060708090a0b0c0d0e0f10")
 
+  // The P-256 vectors above opt in to ES256; the ML-DSA ones below run on the defaults.
   private val expected: Expectations =
-    Expectations(rpId = "signal.example", origin = "https://signal.example", publicKeySpki = spki)
+    Expectations(
+      rpId = "signal.example",
+      origin = "https://signal.example",
+      publicKeySpki = spki,
+      allowedAlgorithms = Set(SignatureAlgorithm.Es256),
+    )
 
   private def assertion: Assertion = Assertion(authData, clientDataJson, signature, challenge)
 
@@ -231,6 +237,58 @@ class AssertionVerifierTest extends munit.FunSuite {
       !keys.exists(k =>
         AssertionVerifier.verify(expected.copy(publicKeySpki = k), assertion).isRight
       )
+    )
+  }
+
+  private val mlDsaExpected: Expectations =
+    Expectations(
+      rpId = "signal.example",
+      origin = "https://signal.example",
+      publicKeySpki = ByteVector.fromValidBase64(MlDsaVectors.spki44),
+    )
+
+  private val mlDsaAssertion: Assertion =
+    assertion.copy(signature = ByteVector.fromValidBase64(MlDsaVectors.assertion44Signature))
+
+  test("accepts a valid ML-DSA-44 assertion with the default expectations") {
+    assertEquals(AssertionVerifier.verify(mlDsaExpected, mlDsaAssertion).map(_.counter), Right(7L))
+  }
+
+  test("rejects a tampered ML-DSA-44 assertion signature") {
+    val sig = mlDsaAssertion.signature
+    assertEquals(
+      AssertionVerifier.verify(
+        mlDsaExpected,
+        mlDsaAssertion.copy(signature = sig.init :+ (sig.last ^ 0x01).toByte),
+      ),
+      Left("signature verification failed"),
+    )
+  }
+
+  test("rejects an ES256 credential by default") {
+    assertEquals(
+      AssertionVerifier.verify(
+        expected.copy(allowedAlgorithms = Expectations("", "", ByteVector.empty).allowedAlgorithms),
+        assertion,
+      ),
+      Left("signature algorithm not allowed: Es256"),
+    )
+  }
+
+  test("rejects an ML-DSA credential when only ES256 is allowed") {
+    assertEquals(
+      AssertionVerifier.verify(
+        mlDsaExpected.copy(allowedAlgorithms = Set(SignatureAlgorithm.Es256)),
+        mlDsaAssertion,
+      ),
+      Left("signature algorithm not allowed: MlDsa44"),
+    )
+  }
+
+  test("rejects a public key no algorithm covers") {
+    assertEquals(
+      AssertionVerifier.verify(mlDsaExpected.copy(publicKeySpki = spki.dropRight(1)), assertion),
+      Left("unsupported public key"),
     )
   }
 

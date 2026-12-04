@@ -5,8 +5,12 @@ A small, cross-platform (JVM + Scala Native) [WebAuthn](https://www.w3.org/TR/we
 
 Given the fields a browser returns from `navigator.credentials.get()` and the expected
 relying-party context, it tells you whether the assertion is valid. It's pure and total:
-inputs in, `Either[String, Unit]` out, never throws. The only platform-specific piece is the
-ES256 signature check, which uses JCA on the JVM and OpenSSL (via FFI) on Native.
+inputs in, `Either[String, AuthenticatorData]` out, never throws. The only platform-specific piece is the
+signature check, which uses JCA on the JVM and OpenSSL (via FFI) on Native.
+
+**Quantum-safe by default.** Out of the box, only post-quantum **ML-DSA** (FIPS 204) credentials
+are accepted. ES256 (ECDSA P-256) — what nearly every authenticator produces today — has to be
+allowed explicitly; see [Algorithms](#algorithms).
 
 It also ships an **HMAC challenge** helper: tokens are self-validating, so the only server-side
 state is a short-lived set of already-used challenges (see [Replay protection](#replay-protection)).
@@ -14,12 +18,13 @@ state is a short-lived set of already-used challenges (see [Replay protection](#
 ## Scope
 
 - ✅ Assertion (authentication) verification: type, origin, cross-origin flag, challenge match,
-  rpId hash, user-present and user-verified flags, ES256 signature, signature counter.
+  rpId hash, user-present and user-verified flags, signature, signature counter.
+- ✅ Signatures: ML-DSA-44, ML-DSA-65, ML-DSA-87 (default), ES256 (opt-in).
 - ✅ Challenge issue/validate (HMAC-SHA256, TTL-bounded, single-use via a pluggable `ReplayGuard`).
 - ❌ Attestation (registration) verification — out of scope. Registration is expected to
   happen out-of-band: capture the credential's public key (SPKI) once and hand it to this
   library as an expectation (see [Registration](#registration)).
-- ❌ Algorithms other than ES256 (e.g. EdDSA, RS256).
+- ❌ Other algorithms (EdDSA, RS256, composite/hybrid ML-DSA + ECDSA).
 
 ## Usage
 
@@ -36,6 +41,7 @@ val expected = Expectations(
   rpId = "example.com",
   origin = "https://example.com",
   publicKeySpki = ByteVector(/* the credential's DER SPKI public key */),
+  // allowedAlgorithms = SignatureAlgorithm.quantumSafe  — the default; see "Algorithms"
 )
 
 val assertion = Assertion(
@@ -81,18 +87,60 @@ secret store); `Challenge.apply` fails with an `IllegalArgumentException` otherw
 request can't be passed to `verify` by accident. If you issue and consume challenges with your
 own server-side store instead, wrap them with `Challenge.Validated.trusted(bytes)`.
 
-### Registration
+### Algorithms
 
-Only ES256 credentials on P-256 can be verified; any other public key makes `verify` fail.
-When creating credentials, restrict the algorithm so authenticators that also support others
-(e.g. YubiKey 5's Ed25519) don't pick one this library can't check:
+| `SignatureAlgorithm` | COSE `alg` | Quantum-safe | Allowed by default |
+| --- | --- | --- | --- |
+| `MlDsa44` | -48 | ✅ | ✅ |
+| `MlDsa65` | -49 | ✅ | ✅ |
+| `MlDsa87` | -50 | ✅ | ✅ |
+| `Es256` | -7 | ❌ | ❌ |
 
-```js
-navigator.credentials.create({ publicKey: { pubKeyCredParams: [{ type: "public-key", alg: -7 }], ... } })
+The algorithm is read off the stored public key, and `verify` rejects a credential whose
+algorithm isn't in `Expectations.allowedAlgorithms` (`"signature algorithm not allowed: Es256"`),
+before looking at its signature.
+
+Why ES256 is off by default: an assertion is only as strong as the credential key, and a large
+enough quantum computer derives a P-256 private key from its public key — which is not a secret.
+Unlike encrypted traffic there's nothing to "harvest now", but every stored ES256 credential
+becomes forgeable the day such a machine exists, so migrating takes years of lead time.
+
+**Most authenticators can't make ML-DSA credentials yet.** Until yours can, allow ES256
+explicitly — ideally alongside ML-DSA, so credentials can move over as authenticators gain it:
+
+```scala
+Expectations(
+  rpId = "example.com",
+  origin = "https://example.com",
+  publicKeySpki = storedKey,
+  allowedAlgorithms = SignatureAlgorithm.quantumSafe + SignatureAlgorithm.Es256,
+)
 ```
 
-Store the key as a DER SubjectPublicKeyInfo with an uncompressed point — what
-`AuthenticatorAttestationResponse.getPublicKey()` returns for ES256.
+Runtime requirements for ML-DSA: a JDK with an ML-DSA provider on the JVM — JDK 24+ (JEP 497),
+and recent JDK 17 and 21 updates carry a backport (17.0.21 and 21.0.13 do; JDK 11 has none) — and
+**OpenSSL 3.5+** on Native. `java.security.Signature.getInstance("ML-DSA-44")` tells you whether
+yours has one. Without it the library still runs (it targets JDK 11), but every ML-DSA signature
+fails to verify — so with the defaults, every login is rejected. It fails closed, never open.
+
+### Registration
+
+When creating credentials, list only algorithms you allow, preferring ML-DSA, so an authenticator
+doesn't pick one `verify` will reject:
+
+```js
+navigator.credentials.create({ publicKey: { pubKeyCredParams: [
+  { type: "public-key", alg: -49 },  // ML-DSA-65
+  { type: "public-key", alg: -48 },  // ML-DSA-44
+  { type: "public-key", alg: -7 },   // ES256 — only if you allow it
+], ... } })
+```
+
+Store the key as a DER SubjectPublicKeyInfo — what `AuthenticatorAttestationResponse.getPublicKey()`
+returns (for ES256, with an uncompressed point). Check `getPublicKeyAlgorithm()` to see which one
+the authenticator picked. A browser returns `null` from `getPublicKey()` for algorithms it doesn't
+know itself, which may include ML-DSA; then build the SPKI from the COSE key in the attestation
+object (an ML-DSA SPKI is a fixed 22-byte DER header followed by the raw public key).
 
 ### User verification
 
@@ -130,7 +178,7 @@ consumes each challenge through a `ReplayGuard[F]`, and rejects a second use wit
 
 ## Scala Native linking
 
-The Native `Es256Platform` binds OpenSSL's `libcrypto`. Consuming Native builds must link it
+The Native `SignaturePlatform` binds OpenSSL's `libcrypto` — **3.5 or newer** for ML-DSA. Consuming Native builds must link it
 into the final binary, e.g. in your `project.scala` / build:
 
 ```
