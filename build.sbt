@@ -75,7 +75,7 @@ val commonSettings = Seq(
     "com.github.plokhotnyuk.jsoniter-scala" %%% "jsoniter-scala-core" % "2.43.0",
     "org.typelevel" %%% "cats-effect-std" % "3.7.1",
     "co.fs2" %%% "fs2-core" % "3.16.0",
-    "org.scalameta" %%% "munit" % "1.3.6" % Test,
+    "org.scalameta" %%% "munit" % "1.3.7" % Test,
     "org.typelevel" %%% "munit-cats-effect" % "2.2.1" % Test,
   ),
 )
